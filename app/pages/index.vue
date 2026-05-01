@@ -27,6 +27,23 @@ const ExtractResultSchema = v.object({
 
 type ExtractResult = v.InferOutput<typeof ExtractResultSchema>
 
+const SendStatusSchema = v.object({
+  index: v.number(),
+  recipient: v.optional(v.string()),
+  target: v.optional(v.string()),
+  status: v.picklist(['sending', 'sent', 'failed', 'skipped']),
+  subject: v.optional(v.string()),
+  id: v.optional(v.string()),
+  error: v.optional(v.string()),
+  reason: v.optional(v.string()),
+})
+type SendStatus = v.InferOutput<typeof SendStatusSchema>
+
+const SendStartSchema = v.object({
+  total: v.number(),
+  testMode: v.boolean(),
+})
+
 const ACCEPTED = ['txt', 'csv', 'tsv', 'xlsx', 'xls']
 
 const state = ref<'idle' | 'loading' | 'result' | 'error'>('idle')
@@ -37,11 +54,22 @@ const fileInput = ref<HTMLInputElement | null>(null)
 const loadingFilename = ref('')
 const justCopied = ref(false)
 
+const sendState = ref<'idle' | 'running' | 'done' | 'error'>('idle')
+const sendStatuses = ref<SendStatus[]>([])
+const sendTotal = ref(0)
+const sendTestMode = ref(false)
+const sendErrorMsg = ref('')
+
 function reset() {
   state.value = 'idle'
   result.value = null
   errorMsg.value = ''
   loadingFilename.value = ''
+  sendState.value = 'idle'
+  sendStatuses.value = []
+  sendTotal.value = 0
+  sendTestMode.value = false
+  sendErrorMsg.value = ''
   if (fileInput.value) fileInput.value.value = ''
 }
 
@@ -68,11 +96,93 @@ async function upload(file: File) {
     const raw = await $fetch('/api/upload', { method: 'POST', body })
     result.value = v.parse(ExtractResultSchema, raw)
     state.value = 'result'
+    if (result.value.structured.rows?.length) {
+      void startSending(result.value.structured.rows)
+    }
   }
   catch (e: unknown) {
     const err = e as { statusMessage?: string, data?: { statusMessage?: string }, message?: string }
     errorMsg.value = err.statusMessage || err.data?.statusMessage || err.message || 'Upload failed.'
     state.value = 'error'
+  }
+}
+
+async function startSending(rows: Record<string, unknown>[]) {
+  sendState.value = 'running'
+  sendStatuses.value = []
+  sendTotal.value = 0
+  sendTestMode.value = false
+  sendErrorMsg.value = ''
+
+  try {
+    const response = await fetch('/api/send-rejections', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
+      body: JSON.stringify({ rows }),
+    })
+
+    if (!response.ok || !response.body) {
+      sendState.value = 'error'
+      sendErrorMsg.value = `Failed to start sending (HTTP ${response.status})`
+      return
+    }
+
+    const reader = response.body.getReader()
+    const decoder = new TextDecoder()
+    let buffer = ''
+
+    while (true) {
+      const { value, done } = await reader.read()
+      if (done) break
+      buffer += decoder.decode(value, { stream: true })
+
+      let idx
+      while ((idx = buffer.indexOf('\n\n')) !== -1) {
+        const chunk = buffer.slice(0, idx)
+        buffer = buffer.slice(idx + 2)
+        handleSseChunk(chunk)
+      }
+    }
+
+    if (sendState.value === 'running') sendState.value = 'done'
+  }
+  catch (e: unknown) {
+    sendState.value = 'error'
+    sendErrorMsg.value = (e as Error).message || 'Streaming failed'
+  }
+}
+
+function handleSseChunk(chunk: string) {
+  let event = 'message'
+  let data = ''
+  for (const line of chunk.split('\n')) {
+    if (line.startsWith('event:')) event = line.slice(6).trim()
+    else if (line.startsWith('data:')) data += line.slice(5).trim()
+  }
+  if (!data) return
+
+  let parsed: unknown
+  try { parsed = JSON.parse(data) }
+  catch { return }
+
+  if (event === 'start') {
+    const start = v.parse(SendStartSchema, parsed)
+    sendTotal.value = start.total
+    sendTestMode.value = start.testMode
+  }
+  else if (event === 'row') {
+    const status = v.parse(SendStatusSchema, parsed)
+    const existing = sendStatuses.value.findIndex(s => s.index === status.index)
+    if (existing >= 0) sendStatuses.value[existing] = status
+    else sendStatuses.value.push(status)
+  }
+  else if (event === 'done') {
+    sendState.value = 'done'
+  }
+  else if (event === 'error') {
+    sendState.value = 'error'
+    const err = parsed as { error?: string }
+    sendErrorMsg.value = err.error || 'Send stream errored'
   }
 }
 
@@ -273,6 +383,78 @@ function formatBytes(n: number): string {
                 </dd>
               </div>
             </dl>
+          </section>
+
+          <section v-if="sendState !== 'idle'">
+            <div class="mb-2 flex items-center justify-between">
+              <h2 class="text-xs font-semibold uppercase tracking-wide text-slate-500">
+                Sending rejections
+              </h2>
+              <span class="text-xs text-slate-500">
+                <template v-if="sendState === 'running'">
+                  {{ sendStatuses.filter(s => s.status === 'sent').length }} / {{ sendTotal }} sent
+                </template>
+                <template v-else-if="sendState === 'done'">
+                  Done — {{ sendStatuses.filter(s => s.status === 'sent').length }} sent,
+                  {{ sendStatuses.filter(s => s.status === 'failed').length }} failed,
+                  {{ sendStatuses.filter(s => s.status === 'skipped').length }} skipped
+                </template>
+              </span>
+            </div>
+            <div
+              v-if="sendTestMode"
+              class="mb-2 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800"
+            >
+              Test mode: every email is being routed to <span class="font-mono">RESEND_TEST_TO</span> instead of the recipient in the file.
+            </div>
+            <div
+              v-if="sendErrorMsg"
+              class="mb-2 rounded-md border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800"
+            >
+              {{ sendErrorMsg }}
+            </div>
+            <ul class="divide-y divide-slate-100 rounded-lg border border-slate-200">
+              <li
+                v-for="status in sendStatuses"
+                :key="status.index"
+                class="flex items-center justify-between gap-3 px-3 py-2 text-sm"
+              >
+                <div class="flex min-w-0 items-center gap-2">
+                  <span
+                    :class="{
+                      'bg-slate-300': status.status === 'sending',
+                      'bg-emerald-500': status.status === 'sent',
+                      'bg-red-500': status.status === 'failed',
+                      'bg-amber-400': status.status === 'skipped',
+                    }"
+                    class="h-2 w-2 shrink-0 rounded-full"
+                  />
+                  <span class="truncate font-mono text-xs text-slate-700">
+                    {{ status.recipient || `row ${status.index + 1}` }}
+                  </span>
+                  <span
+                    v-if="sendTestMode && status.target && status.target !== status.recipient"
+                    class="truncate font-mono text-xs text-slate-400"
+                  >
+                    → {{ status.target }}
+                  </span>
+                </div>
+                <div class="shrink-0 text-xs">
+                  <span v-if="status.status === 'sending'" class="text-slate-500">Sending…</span>
+                  <span v-else-if="status.status === 'sent'" class="text-emerald-700">Sent</span>
+                  <span v-else-if="status.status === 'failed'" class="text-red-700" :title="status.error">
+                    Failed
+                  </span>
+                  <span v-else class="text-amber-700" :title="status.reason">Skipped</span>
+                </div>
+              </li>
+              <li
+                v-if="sendState === 'running' && sendStatuses.length < sendTotal"
+                class="px-3 py-2 text-xs italic text-slate-400"
+              >
+                Waiting for next row…
+              </li>
+            </ul>
           </section>
 
           <section v-if="result.structured.rows?.length">
