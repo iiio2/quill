@@ -9,5 +9,10 @@ export default defineNuxtConfig({
     optimizeDeps: {
       include: ['valibot']
     }
+  },
+  runtimeConfig: {
+    googleGenerativeAiApiKey: '',
+    resendApiKey: '',
+    resendFromEmail: ''
   }
 })

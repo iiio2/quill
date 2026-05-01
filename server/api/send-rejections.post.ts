@@ -45,9 +45,9 @@ function buildPrompt(row: Record<string, unknown>) {
 }
 
 export default defineEventHandler(async (event) => {
-  const apiKey = process.env.RESEND_API_KEY
-  const fromEmail = process.env.RESEND_FROM_EMAIL
-  const testTo = process.env.RESEND_TEST_TO
+  const apiKey = useRuntimeConfig().googleGenerativeAiApiKey
+  const fromEmail = useRuntimeConfig().resendFromEmail
+  const testTo = useRuntimeConfig().resendTestTo
 
   if (!apiKey) {
     throw createError({ statusCode: 500, statusMessage: 'RESEND_API_KEY is not set' })
