@@ -11,9 +11,16 @@
   },
   "dependencies": {
     "@ai-sdk/google": "^3.0.66",
+    "@ai-sdk/valibot": "^2.0.26",
     "ai": "^6.0.172",
     "nuxt": "^4.4.4",
+    "papaparse": "^5.5.3",
+    "valibot": "^1.3.1",
     "vue": "^3.5.33",
-    "vue-router": "^5.0.6"
+    "vue-router": "^5.0.6",
+    "xlsx": "^0.18.5"
+  },
+  "devDependencies": {
+    "@types/papaparse": "^5.5.2"
   }
 }
