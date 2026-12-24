@@ -22,6 +22,7 @@ const ExtractResultSchema = v.object({
   filename: v.string(),
   kind: KindSchema,
   parseMeta: ParseMetaSchema,
+  sendMode: v.picklist(['live', 'test', 'disabled']),
   structured: StructuredSchema,
 })
 
@@ -39,10 +40,40 @@ const SendStatusSchema = v.object({
 })
 type SendStatus = v.InferOutput<typeof SendStatusSchema>
 
-const SendStartSchema = v.object({
+const PlanStartSchema = v.object({
   total: v.number(),
+  columns: v.array(v.string()),
   testMode: v.boolean(),
 })
+
+const PlanDoneSchema = v.object({
+  sent: v.number(),
+  failed: v.number(),
+  skipped: v.number(),
+  aborted: v.boolean(),
+  abortReason: v.optional(v.string()),
+})
+
+const ToolCallSchema = v.object({
+  toolName: v.string(),
+  args: v.unknown(),
+})
+
+const ToolResultSchema = v.object({
+  toolName: v.string(),
+  result: v.unknown(),
+})
+
+const LogSchema = v.object({
+  message: v.string(),
+})
+
+interface AgentActivity {
+  id: number
+  kind: 'tool-call' | 'tool-result' | 'log'
+  toolName?: string
+  text: string
+}
 
 const ACCEPTED = ['txt', 'csv', 'tsv', 'xlsx', 'xls']
 
@@ -59,8 +90,17 @@ const sendStatuses = ref<SendStatus[]>([])
 const sendTotal = ref(0)
 const sendTestMode = ref(false)
 const sendErrorMsg = ref('')
+const agentActivity = ref<AgentActivity[]>([])
+const planAborted = ref<{ aborted: boolean, reason?: string } | null>(null)
+let activityCounter = 0
+
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/i
+const emailColumn = ref('')
+let sendController: AbortController | null = null
 
 function reset() {
+  stopSending()
+  emailColumn.value = ''
   state.value = 'idle'
   result.value = null
   errorMsg.value = ''
@@ -70,6 +110,8 @@ function reset() {
   sendTotal.value = 0
   sendTestMode.value = false
   sendErrorMsg.value = ''
+  agentActivity.value = []
+  planAborted.value = null
   if (fileInput.value) fileInput.value.value = ''
 }
 
@@ -96,9 +138,7 @@ async function upload(file: File) {
     const raw = await $fetch('/api/upload', { method: 'POST', body })
     result.value = v.parse(ExtractResultSchema, raw)
     state.value = 'result'
-    if (result.value.structured.rows?.length) {
-      void startSending(result.value.structured.rows)
-    }
+    emailColumn.value = guessEmailColumn()
   }
   catch (e: unknown) {
     const err = e as { statusMessage?: string, data?: { statusMessage?: string }, message?: string }
@@ -107,23 +147,67 @@ async function upload(file: File) {
   }
 }
 
-async function startSending(rows: Record<string, unknown>[]) {
+function countEmails(column: string): number {
+  const rows = result.value?.structured.rows ?? []
+  return rows.filter((row) => {
+    const value = row[column]
+    return typeof value === 'string' && EMAIL_RE.test(value.trim())
+  }).length
+}
+
+function guessEmailColumn(): string {
+  let best = ''
+  let bestCount = 0
+  for (const column of rowColumns.value) {
+    const count = countEmails(column)
+    if (count > bestCount) {
+      best = column
+      bestCount = count
+    }
+  }
+  return best
+}
+
+const recipientCount = computed(() => (emailColumn.value ? countEmails(emailColumn.value) : 0))
+
+function stopSending() {
+  sendController?.abort()
+  sendController = null
+}
+
+onBeforeUnmount(stopSending)
+
+async function startSending() {
+  const rows = result.value?.structured.rows
+  if (!rows?.length || sendState.value === 'running') return
+
+  const controller = new AbortController()
+  sendController = controller
   sendState.value = 'running'
   sendStatuses.value = []
   sendTotal.value = 0
   sendTestMode.value = false
   sendErrorMsg.value = ''
+  agentActivity.value = []
+  planAborted.value = null
 
   try {
-    const response = await fetch('/api/send-rejections', {
+    const response = await fetch('/api/run', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
-      body: JSON.stringify({ rows }),
+      body: JSON.stringify({
+        rows,
+        emailColumn: emailColumn.value,
+        mode: result.value?.sendMode,
+        filename: result.value?.filename,
+      }),
+      signal: controller.signal,
     })
 
     if (!response.ok || !response.body) {
       sendState.value = 'error'
-      sendErrorMsg.value = `Failed to start sending (HTTP ${response.status})`
+      const detail = await response.json().catch(() => null) as { statusMessage?: string } | null
+      sendErrorMsg.value = detail?.statusMessage || `Failed to start sending (HTTP ${response.status})`
       return
     }
 
@@ -147,6 +231,14 @@ async function startSending(rows: Record<string, unknown>[]) {
     if (sendState.value === 'running') sendState.value = 'done'
   }
   catch (e: unknown) {
+    if (controller.signal.aborted) {
+      // reset() clears the result first; only report a stop on the run still on screen.
+      if (sendController === null && state.value === 'result') {
+        sendState.value = 'done'
+        planAborted.value = { aborted: true, reason: 'Stopped. An email already in progress may still arrive.' }
+      }
+      return
+    }
     sendState.value = 'error'
     sendErrorMsg.value = (e as Error).message || 'Streaming failed'
   }
@@ -165,8 +257,8 @@ function handleSseChunk(chunk: string) {
   try { parsed = JSON.parse(data) }
   catch { return }
 
-  if (event === 'start') {
-    const start = v.parse(SendStartSchema, parsed)
+  if (event === 'plan-start') {
+    const start = v.parse(PlanStartSchema, parsed)
     sendTotal.value = start.total
     sendTestMode.value = start.testMode
   }
@@ -176,14 +268,58 @@ function handleSseChunk(chunk: string) {
     if (existing >= 0) sendStatuses.value[existing] = status
     else sendStatuses.value.push(status)
   }
-  else if (event === 'done') {
+  else if (event === 'tool-call') {
+    const call = v.parse(ToolCallSchema, parsed)
+    agentActivity.value.push({
+      id: ++activityCounter,
+      kind: 'tool-call',
+      toolName: call.toolName,
+      text: summarizeArgs(call.args),
+    })
+  }
+  else if (event === 'tool-result') {
+    const r = v.parse(ToolResultSchema, parsed)
+    agentActivity.value.push({
+      id: ++activityCounter,
+      kind: 'tool-result',
+      toolName: r.toolName,
+      text: summarizeResult(r.result),
+    })
+  }
+  else if (event === 'log') {
+    const log = v.parse(LogSchema, parsed)
+    agentActivity.value.push({ id: ++activityCounter, kind: 'log', text: log.message })
+  }
+  else if (event === 'plan-done') {
+    const done = v.parse(PlanDoneSchema, parsed)
     sendState.value = 'done'
+    if (done.aborted) planAborted.value = { aborted: true, reason: done.abortReason }
   }
   else if (event === 'error') {
     sendState.value = 'error'
     const err = parsed as { error?: string }
     sendErrorMsg.value = err.error || 'Send stream errored'
   }
+}
+
+function summarizeArgs(args: unknown): string {
+  if (!args || typeof args !== 'object') return ''
+  const entries = Object.entries(args as Record<string, unknown>)
+  if (entries.length === 0) return ''
+  return entries
+    .map(([k, v]) => `${k}=${typeof v === 'string' ? `"${v}"` : JSON.stringify(v)}`)
+    .join(', ')
+}
+
+function summarizeResult(result: unknown): string {
+  if (!result || typeof result !== 'object') return String(result)
+  const obj = result as Record<string, unknown>
+  if ('error' in obj) return `error: ${String(obj.error)}`
+  const keys = Object.keys(obj)
+  if (keys.length <= 3) {
+    return keys.map(k => `${k}=${JSON.stringify(obj[k])}`).join(', ').slice(0, 200)
+  }
+  return `${keys.length} fields`
 }
 
 function onPick(e: Event) {
@@ -385,6 +521,70 @@ function formatBytes(n: number): string {
             </dl>
           </section>
 
+          <section
+            v-if="result.structured.rows?.length && sendState === 'idle'"
+            class="rounded-lg border border-slate-200 bg-slate-50 px-4 py-4"
+          >
+            <h2 class="mb-2 text-xs font-semibold uppercase tracking-wide text-slate-500">
+              Send rejection emails
+            </h2>
+            <p v-if="result.sendMode === 'disabled'" class="text-sm text-slate-700">
+              Sending is off. Set <span class="font-mono text-xs">NUXT_RESEND_TEST_TO</span> to send test emails,
+              or <span class="font-mono text-xs">NUXT_LIVE_SENDING=true</span> to email candidates.
+            </p>
+            <template v-else>
+              <label class="flex flex-wrap items-center gap-2 text-sm text-slate-700">
+                Email column
+                <select
+                  v-model="emailColumn"
+                  class="rounded-md border border-slate-300 bg-white px-2 py-1 text-sm"
+                >
+                  <option value="" disabled>
+                    Choose a column
+                  </option>
+                  <option v-for="col in rowColumns" :key="col" :value="col">
+                    {{ col }}
+                  </option>
+                </select>
+              </label>
+              <p class="mt-2 text-sm text-slate-700">
+                {{ recipientCount }} of {{ result.structured.rows.length }} rows have a valid address.
+                <strong v-if="result.sendMode === 'live'" class="text-red-700">These are real emails to candidates.</strong>
+                <span v-else>Test mode: every email goes to your test address.</span>
+                <span v-if="result.parseMeta.truncated"> The file was cut to the first {{ result.structured.rows.length }} rows.</span>
+              </p>
+              <button
+                class="mt-3 rounded-md px-4 py-2 text-sm font-medium text-white transition disabled:cursor-not-allowed disabled:opacity-50"
+                :class="result.sendMode === 'live' ? 'bg-red-600 hover:bg-red-700' : 'bg-slate-900 hover:bg-slate-700'"
+                :disabled="recipientCount === 0"
+                @click="startSending"
+              >
+                Confirm: send {{ recipientCount }} {{ result.sendMode === 'live' ? 'real' : 'test' }} email{{ recipientCount === 1 ? '' : 's' }}
+              </button>
+            </template>
+          </section>
+
+          <section v-if="agentActivity.length">
+            <h2 class="mb-2 text-xs font-semibold uppercase tracking-wide text-slate-500">
+              Agent activity
+            </h2>
+            <ol class="space-y-1 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-xs">
+              <li
+                v-for="entry in agentActivity"
+                :key="entry.id"
+                :class="{
+                  'text-slate-700': entry.kind === 'tool-call',
+                  'text-slate-500': entry.kind === 'tool-result',
+                  'text-indigo-700': entry.kind === 'log',
+                }"
+              >
+                <span v-if="entry.kind === 'tool-call'">→ {{ entry.toolName }}({{ entry.text }})</span>
+                <span v-else-if="entry.kind === 'tool-result'">  ← {{ entry.toolName }}: {{ entry.text }}</span>
+                <span v-else>• {{ entry.text }}</span>
+              </li>
+            </ol>
+          </section>
+
           <section v-if="sendState !== 'idle'">
             <div class="mb-2 flex items-center justify-between">
               <h2 class="text-xs font-semibold uppercase tracking-wide text-slate-500">
@@ -393,6 +593,12 @@ function formatBytes(n: number): string {
               <span class="text-xs text-slate-500">
                 <template v-if="sendState === 'running'">
                   {{ sendStatuses.filter(s => s.status === 'sent').length }} / {{ sendTotal }} sent
+                  <button
+                    class="ml-2 rounded border border-red-300 px-2 py-0.5 font-medium text-red-700 transition hover:bg-red-50"
+                    @click="stopSending"
+                  >
+                    Stop
+                  </button>
                 </template>
                 <template v-else-if="sendState === 'done'">
                   Done — {{ sendStatuses.filter(s => s.status === 'sent').length }} sent,
@@ -402,10 +608,16 @@ function formatBytes(n: number): string {
               </span>
             </div>
             <div
+              v-if="planAborted?.aborted"
+              class="mb-2 rounded-md border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800"
+            >
+              Run ended early<span v-if="planAborted.reason">: {{ planAborted.reason }}</span>
+            </div>
+            <div
               v-if="sendTestMode"
               class="mb-2 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800"
             >
-              Test mode: every email is being routed to <span class="font-mono">RESEND_TEST_TO</span> instead of the recipient in the file.
+              Test mode: every email is being routed to <span class="font-mono">NUXT_RESEND_TEST_TO</span> instead of the recipient in the file.
             </div>
             <div
               v-if="sendErrorMsg"

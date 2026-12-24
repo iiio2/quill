@@ -2,11 +2,10 @@ import type { MultiPartData } from 'h3'
 import Papa from 'papaparse'
 import * as v from 'valibot'
 import * as XLSX from 'xlsx'
-import { extractorAgent } from '../agents/extractor'
+import { flattenRows, runExtractor, type ExtractorInput } from '../agents/extractor'
 
 const MAX_BYTES = 10 * 1024 * 1024
 const MAX_TXT_CHARS = 200_000
-const MAX_ROWS = 500
 
 const KindSchema = v.picklist(['txt', 'csv', 'xlsx'])
 type Kind = v.InferOutput<typeof KindSchema>
@@ -117,10 +116,8 @@ function parseXlsx(buffer: Buffer): ParsedXlsx {
     workbook = XLSX.read(buffer, { type: 'buffer' })
   }
   catch (cause) {
-    throw createError({
-      statusCode: 422,
-      statusMessage: `failed to parse xlsx: ${(cause as Error).message}`,
-    })
+    console.error('[upload] could not parse spreadsheet:', cause)
+    throw createError({ statusCode: 422, statusMessage: 'could not read this spreadsheet' })
   }
   const sheets: ParsedXlsx['sheets'] = []
   let totalRows = 0
@@ -149,18 +146,15 @@ function parseXlsx(buffer: Buffer): ParsedXlsx {
   }
 }
 
-function buildPrompt(filename: string, parsed: Parsed): string {
-  const header = `File: ${filename} (${parsed.kind})`
-  if (parsed.kind === 'txt') {
-    return `${header}\n\nContent:\n${parsed.text}`
-  }
-  if (parsed.kind === 'csv') {
-    return `${header}\nColumns: ${JSON.stringify(parsed.fields)}\n\nRows (JSON):\n${JSON.stringify(parsed.rows)}`
-  }
-  return `${header}\nSheets: ${parsed.sheets.map(s => s.name).join(', ')}\n\nData (JSON):\n${JSON.stringify(parsed.sheets)}`
+function toExtractorInput(filename: string, parsed: Parsed): ExtractorInput {
+  if (parsed.kind === 'txt') return { kind: 'txt', filename, text: parsed.text }
+  if (parsed.kind === 'csv') return { kind: 'csv', filename, fields: parsed.fields, rows: parsed.rows }
+  return { kind: 'xlsx', filename, sheets: parsed.sheets }
 }
 
 export default defineEventHandler(async (event) => {
+  rateLimit(event, 'upload', 30, 10 * 60_000)
+  assertBodySize(event, MAX_REQUEST_BYTES)
   const parts = await readMultipartFormData(event)
   const file = pickSingleFile(parts)
   const kind = detectKind(file)
@@ -171,27 +165,26 @@ export default defineEventHandler(async (event) => {
         : parseXlsx(file.data)
 
   try {
-    const { output } = await extractorAgent.generate({
-      prompt: buildPrompt(file.filename, parsed),
-    })
+    const input = toExtractorInput(file.filename, parsed)
+    const { output } = await runExtractor(input)
     return {
       filename: file.filename,
       kind,
       parseMeta: parsed.meta,
+      sendMode: resolveSendMode(useRuntimeConfig(event)),
       structured: {
         summary: output.summary,
         documentType: output.documentType,
         fields: safeJsonParse(output.fieldsJson, {}),
-        rows: output.rowsJson ? safeJsonParse(output.rowsJson, []) : undefined,
+        // The parsed file itself, never a copy written by the model: these rows get emailed.
+        rows: input.kind === 'txt' ? undefined : flattenRows(input),
         tags: output.tags,
       },
     }
   }
   catch (cause) {
-    throw createError({
-      statusCode: 502,
-      statusMessage: `extraction failed: ${(cause as Error).message}`,
-    })
+    console.error('[upload] extraction failed:', cause)
+    throw createError({ statusCode: 502, statusMessage: 'extraction failed, see the server log' })
   }
 })
 

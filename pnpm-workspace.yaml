@@ -1,0 +1,7 @@
+# esbuild ships its binary as a package, so its install script is not needed.
+allowBuilds:
+  esbuild: false
+
+# Security fixes that upstream packages have not picked up yet.
+overrides:
+  tar: ^8.0.2

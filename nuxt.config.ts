@@ -11,8 +11,12 @@ export default defineNuxtConfig({
     }
   },
   runtimeConfig: {
-    googleGenerativeAiApiKey: '',
+    authUser: 'admin',
+    authPassword: '',
+    trustProxy: false,
+    liveSending: false,
     resendApiKey: '',
-    resendFromEmail: ''
+    resendFromEmail: '',
+    resendTestTo: ''
   }
 })
