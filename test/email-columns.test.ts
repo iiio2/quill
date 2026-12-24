@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest'
-import { countEmails, defaultEmailColumn, findEmailColumns } from '../app/utils/email-columns'
+import { defaultEmailColumn, emailsIn, findEmailColumns } from '../app/utils/email-columns'
 
 it('preselects the only email column', () => {
   expect(defaultEmailColumn([{ Name: 'Ann', Email: 'ann@x.com' }, { Name: 'Bob', Email: null }])).toBe('Email')
@@ -12,5 +12,9 @@ it('makes the user choose when several columns hold emails', () => {
   ]
   expect(findEmailColumns(rows)).toEqual(['Recruiter', 'Applicant'])
   expect(defaultEmailColumn(rows)).toBe('')
-  expect(countEmails(rows, 'Applicant')).toBe(1)
+  expect(emailsIn(rows, 'Applicant')).toEqual(['ann@x.com'])
+})
+
+it('normalises addresses so the same person matches across files', () => {
+  expect(emailsIn([{ Email: ' Ann@X.com ' }, { Email: null }, {}], 'Email')).toEqual(['ann@x.com'])
 })
