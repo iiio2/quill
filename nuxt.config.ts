@@ -17,9 +17,6 @@ export default defineNuxtConfig({
     }
   },
   runtimeConfig: {
-    authUser: 'admin',
-    authPassword: '',
-    trustProxy: false,
     liveSending: false,
     openaiApiKey: '',
     resendApiKey: '',

@@ -1,28 +1,8 @@
-import { createHash, timingSafeEqual } from 'node:crypto'
 import type { H3Event } from 'h3'
-
-export const MIN_PASSWORD_LENGTH = 16
-
-/** Compares fixed-length digests so neither content nor length leaks through timing. */
-function safeEqual(a: string, b: string): boolean {
-  const digest = (value: string) => createHash('sha256').update(value).digest()
-  return timingSafeEqual(digest(a), digest(b))
-}
-
-export function checkBasicAuth(header: string, user: string, password: string): boolean {
-  const encoded = /^Basic ([A-Za-z0-9+/=]+)$/i.exec(header)?.[1]
-  if (!encoded) return false
-  const decoded = Buffer.from(encoded, 'base64').toString('utf-8')
-  const separator = decoded.indexOf(':')
-  if (separator < 0) return false
-  const userOk = safeEqual(decoded.slice(0, separator), user)
-  const passwordOk = safeEqual(decoded.slice(separator + 1), password)
-  return userOk && passwordOk
-}
 
 /**
  * True unless a browser tells us the request came from another site.
- * Non-browser clients send neither header; they still need credentials.
+ * Non-browser clients send neither header and are allowed through.
  */
 export function isSameOrigin(event: H3Event): boolean {
   const site = getRequestHeader(event, 'sec-fetch-site')
@@ -36,18 +16,6 @@ export function isSameOrigin(event: H3Event): boolean {
   catch {
     return false
   }
-}
-
-/**
- * The connecting address, or the entry our own proxy appended to X-Forwarded-For.
- * Earlier entries in that header are supplied by the client and can be forged.
- */
-export function clientIp(event: H3Event, trustProxy: boolean): string {
-  if (trustProxy) {
-    const forwarded = getRequestHeader(event, 'x-forwarded-for')?.split(',').pop()?.trim()
-    if (forwarded) return forwarded
-  }
-  return event.node.req.socket?.remoteAddress ?? 'unknown'
 }
 
 /**
