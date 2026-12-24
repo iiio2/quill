@@ -64,7 +64,7 @@ export default defineEventHandler(async (event) => {
 
   try {
     const input = toExtractorInput(file.filename, parsed)
-    const { output } = await runExtractor(input, config.openaiApiKey)
+    const output = await runExtractor(input, config.openaiApiKey)
     return {
       filename: file.filename,
       kind,

@@ -63,31 +63,14 @@ export default defineEventHandler(async (event) => {
 
   const run = async () => {
     try {
-      const { agent, prompt, state, columns } = createOrchestrator({ rows, filename, openaiApiKey, emit })
+      const { columns, plan } = createOrchestrator({ rows, filename, openaiApiKey, emit })
       await emit({ type: 'plan-start', total: rows.length, columns, testMode: mode === 'test' })
 
-      const result = await agent.stream({ prompt, abortSignal: controller.signal })
-
-      for await (const part of result.fullStream) {
-        if (part.type === 'tool-call') {
-          await emit({ type: 'tool-call', toolName: part.toolName, args: part.input })
-        }
-        else if (part.type === 'tool-result') {
-          await emit({ type: 'tool-result', toolName: part.toolName, result: part.output })
-        }
-        else if (part.type === 'tool-error') {
-          // The agent sees the error too and can try again.
-          console.error(`[run] tool ${part.toolName} failed:`, part.error)
-          await emit({ type: 'log', message: `Tool ${part.toolName} failed` })
-        }
-        else if (part.type === 'error') {
-          throw part.error
-        }
-      }
+      const { nameColumn, roleColumn, abortReason } = await plan(controller.signal)
       if (controller.signal.aborted) return
 
-      if (state.aborted) {
-        await emit({ type: 'plan-done', sent: 0, failed: 0, skipped: 0, aborted: true, abortReason: state.abortReason })
+      if (abortReason !== undefined) {
+        await emit({ type: 'plan-done', sent: 0, failed: 0, skipped: 0, aborted: true, abortReason })
         return
       }
 
@@ -95,8 +78,8 @@ export default defineEventHandler(async (event) => {
       const { stopReason, ...counts } = await sendRejections({
         rows,
         emailColumn,
-        nameColumn: state.nameColumn,
-        roleColumn: state.roleColumn,
+        nameColumn,
+        roleColumn,
         fromEmail,
         testTo: mode === 'test' ? testTo : undefined,
         send: (email, options) => resend.emails.send(email, options),

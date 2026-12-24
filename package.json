@@ -11,9 +11,10 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@ai-sdk/openai": "^3.0.151",
-    "@ai-sdk/valibot": "^2.0.70",
-    "ai": "^6.0.352",
+    "@langchain/core": "^1.5.7",
+    "@langchain/langgraph": "^1.8.2",
+    "@langchain/openai": "^1.9.1",
+    "@valibot/to-json-schema": "^1.8.1",
     "nuxt": "^4.7.1",
     "papaparse": "^5.7.2",
     "resend": "^6.51.0",

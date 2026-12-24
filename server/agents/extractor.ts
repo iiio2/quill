@@ -1,7 +1,10 @@
-import { createOpenAI, type OpenAILanguageModelResponsesOptions } from '@ai-sdk/openai'
-import { valibotSchema } from '@ai-sdk/valibot'
-import { Output, ToolLoopAgent, stepCountIs, tool } from 'ai'
+import { END, MessagesAnnotation, START, StateGraph } from '@langchain/langgraph'
+import { ToolNode, toolsCondition } from '@langchain/langgraph/prebuilt'
+import { toJsonSchema } from '@valibot/to-json-schema'
 import * as v from 'valibot'
+import { createModelNode, limitAgentSteps, recursionLimitFor, valibotTool } from './graph'
+
+const MAX_AGENT_STEPS = 8
 
 // OpenAI strict output needs a strict object with no optional fields.
 export const ExtractedDocument = v.strictObject({
@@ -49,110 +52,110 @@ function buildExtractorTools(input: ExtractorInput) {
   const labels = labelColumns(columns)
   const columnByLabel = new Map(Array.from(labels, ([column, label]) => [label, column]))
 
-  return {
-    list_columns: tool({
+  return [
+    valibotTool({
+      name: 'list_columns',
       description:
         'List the column names in the file along with an inferred type and a fill rate. '
         + 'Returns the dataset shape (rowCount, columnCount, sheetCount). '
         + 'Use this first for csv/xlsx input to understand the structure before drilling in.',
-      inputSchema: valibotSchema(v.object({})),
-      execute: async () => {
-        if (input.kind === 'txt') {
-          return {
-            kind: 'txt' as const,
-            charCount: input.text.length,
-            note: 'Free-form text file; no columns. Use sample_text to read content.',
-          }
-        }
+      schema: v.object({}),
+    }, async () => {
+      if (input.kind === 'txt') {
         return {
-          kind: input.kind,
-          rowCount: rows.length,
-          columnCount: columns.length,
-          sheetCount: input.kind === 'xlsx' ? input.sheets.length : undefined,
-          columns: columns.map((name) => {
-            const values = rows.map(r => r[name])
-            const filled = values.filter(v => v !== null && v !== undefined && v !== '').length
-            const firstFilled = values.find(v => v !== null && v !== undefined && v !== '')
-            return {
-              name: labels.get(name),
-              inferredType: inferType(firstFilled),
-              fillRate: rows.length === 0 ? 0 : Math.round((filled / rows.length) * 100) / 100,
-            }
-          }),
+          kind: 'txt' as const,
+          charCount: input.text.length,
+          note: 'Free-form text file; no columns. Use sample_text to read content.',
         }
-      },
+      }
+      return {
+        kind: input.kind,
+        rowCount: rows.length,
+        columnCount: columns.length,
+        sheetCount: input.kind === 'xlsx' ? input.sheets.length : undefined,
+        columns: columns.map((name) => {
+          const values = rows.map(r => r[name])
+          const filled = values.filter(v => v !== null && v !== undefined && v !== '').length
+          const firstFilled = values.find(v => v !== null && v !== undefined && v !== '')
+          return {
+            name: labels.get(name),
+            inferredType: inferType(firstFilled),
+            fillRate: rows.length === 0 ? 0 : Math.round((filled / rows.length) * 100) / 100,
+          }
+        }),
+      }
     }),
 
-    get_column_stats: tool({
+    valibotTool({
+      name: 'get_column_stats',
       description:
         'Get detailed stats for a single column: total rows, filled count, distinct sample values (up to 8), '
         + 'and inferred type. Use this when you need to confirm what a column actually contains.',
-      inputSchema: valibotSchema(v.object({
+      schema: v.object({
         column: v.string(),
-      })),
-      execute: async ({ column: label }) => {
-        if (input.kind === 'txt') {
-          return { error: 'No columns in a txt file.' }
-        }
-        const column = columnByLabel.get(label)
-        if (column === undefined) {
-          return { error: `Unknown column "${label}". Known columns: ${Array.from(columnByLabel.keys()).join(', ')}` }
-        }
-        const values = rows.map(r => r[column])
-        const filledValues = values.filter(v => v !== null && v !== undefined && v !== '')
-        const distinct = new Map<string, number>()
-        for (const v of filledValues) {
-          const key = String(v)
-          distinct.set(key, (distinct.get(key) ?? 0) + 1)
-        }
-        const samples = Array.from(distinct.entries())
-          .sort(([, a], [, b]) => b - a)
-          .slice(0, 8)
-          .map(([value, count]) => ({ value: redactValue(value), count }))
-        return {
-          column: label,
-          totalRows: rows.length,
-          filled: filledValues.length,
-          empty: rows.length - filledValues.length,
-          distinctValues: distinct.size,
-          inferredType: inferType(filledValues[0]),
-          samples,
-        }
-      },
+      }),
+    }, async ({ column: label }) => {
+      if (input.kind === 'txt') {
+        return { error: 'No columns in a txt file.' }
+      }
+      const column = columnByLabel.get(label)
+      if (column === undefined) {
+        return { error: `Unknown column "${label}". Known columns: ${Array.from(columnByLabel.keys()).join(', ')}` }
+      }
+      const values = rows.map(r => r[column])
+      const filledValues = values.filter(v => v !== null && v !== undefined && v !== '')
+      const distinct = new Map<string, number>()
+      for (const v of filledValues) {
+        const key = String(v)
+        distinct.set(key, (distinct.get(key) ?? 0) + 1)
+      }
+      const samples = Array.from(distinct.entries())
+        .sort(([, a], [, b]) => b - a)
+        .slice(0, 8)
+        .map(([value, count]) => ({ value: redactValue(value), count }))
+      return {
+        column: label,
+        totalRows: rows.length,
+        filled: filledValues.length,
+        empty: rows.length - filledValues.length,
+        distinctValues: distinct.size,
+        inferredType: inferType(filledValues[0]),
+        samples,
+      }
     }),
 
-    sample_rows: tool({
+    valibotTool({
+      name: 'sample_rows',
       description:
         'Return up to N rows from the file (default 5, max 25). For xlsx, pulls from across all sheets. '
         + 'Use to see how multiple columns relate in actual records.',
-      inputSchema: valibotSchema(v.object({
+      schema: v.object({
         n: v.optional(v.pipe(v.number(), v.minValue(1), v.maxValue(25))),
-      })),
-      execute: async ({ n }) => {
-        if (input.kind === 'txt') {
-          return { error: 'No rows in a txt file. Use sample_text instead.' }
-        }
-        const limit = n ?? 5
-        return { rows: rows.slice(0, limit).map(row => redactRow(row, labels)), totalAvailable: rows.length }
-      },
+      }),
+    }, async ({ n }) => {
+      if (input.kind === 'txt') {
+        return { error: 'No rows in a txt file. Use sample_text instead.' }
+      }
+      const limit = n ?? 5
+      return { rows: rows.slice(0, limit).map(row => redactRow(row, labels)), totalAvailable: rows.length }
     }),
 
-    sample_text: tool({
+    valibotTool({
+      name: 'sample_text',
       description:
         'Return the first N characters of a txt file (default 1000, max 5000). '
         + 'Only valid for free-form txt input.',
-      inputSchema: valibotSchema(v.object({
+      schema: v.object({
         n: v.optional(v.pipe(v.number(), v.minValue(50), v.maxValue(5000))),
-      })),
-      execute: async ({ n }) => {
-        if (input.kind !== 'txt') {
-          return { error: 'Not a txt file. Use sample_rows or list_columns instead.' }
-        }
-        const limit = n ?? 1000
-        return { text: redactText(input.text).slice(0, limit), totalChars: input.text.length }
-      },
+      }),
+    }, async ({ n }) => {
+      if (input.kind !== 'txt') {
+        return { error: 'Not a txt file. Use sample_rows or list_columns instead.' }
+      }
+      const limit = n ?? 1000
+      return { text: redactText(input.text).slice(0, limit), totalChars: input.text.length }
     }),
-  }
+  ]
 }
 
 const extractorInstructions = [
@@ -176,19 +179,27 @@ const extractorInstructions = [
   'Never fabricate values that are not present in the input.',
 ].join('\n')
 
-export async function runExtractor(input: ExtractorInput, openaiApiKey: string) {
-  const agent = new ToolLoopAgent({
-    model: createOpenAI({ apiKey: openaiApiKey })('gpt-6-luna'),
-    // Files contain candidate data, so do not let OpenAI store the responses.
-    providerOptions: {
-      openai: { store: false } satisfies OpenAILanguageModelResponsesOptions,
-    },
-    instructions: extractorInstructions,
-    tools: buildExtractorTools(input),
-    output: Output.object({ schema: valibotSchema(ExtractedDocument) }),
-    stopWhen: stepCountIs(8),
-  })
+function createExtractor(input: ExtractorInput, openaiApiKey: string) {
+  const tools = buildExtractorTools(input)
 
+  return new StateGraph(MessagesAnnotation)
+    .addNode('agent', createModelNode({
+      openaiApiKey,
+      instructions: extractorInstructions,
+      tools,
+      responseFormat: {
+        type: 'json_schema',
+        json_schema: { name: 'extracted_document', schema: { ...toJsonSchema(ExtractedDocument) }, strict: true },
+      },
+    }))
+    .addNode('tools', new ToolNode(tools))
+    .addEdge(START, 'agent')
+    .addConditionalEdges('agent', toolsCondition, ['tools', END])
+    .addConditionalEdges('tools', limitAgentSteps(MAX_AGENT_STEPS), ['agent', END])
+    .compile()
+}
+
+export async function runExtractor(input: ExtractorInput, openaiApiKey: string) {
   const filename = redactText(input.filename)
   const header = input.kind === 'txt'
     ? `File: ${filename} (txt, ${input.text.length} chars)`
@@ -196,7 +207,15 @@ export async function runExtractor(input: ExtractorInput, openaiApiKey: string) 
       ? `File: ${filename} (csv, ${input.rows.length} rows, ${input.fields.length} columns)`
       : `File: ${filename} (xlsx, ${input.sheets.length} sheets)`
 
-  return agent.generate({
-    prompt: `${header}\n\nUse the tools to inspect the file, then produce the structured output.`,
-  })
+  const { messages } = await createExtractor(input, openaiApiKey).invoke({
+    messages: [{
+      role: 'user',
+      content: `${header}\n\nUse the tools to inspect the file, then produce the structured output.`,
+    }],
+  }, { recursionLimit: recursionLimitFor(MAX_AGENT_STEPS) })
+
+  const answer = messages.at(-1)
+  if (answer?.type !== 'ai') throw new Error(`No answer after ${MAX_AGENT_STEPS} agent steps`)
+  // Not answer.text: that also holds any commentary the model wrote before its final answer.
+  return v.parse(ExtractedDocument, answer.additional_kwargs.parsed)
 }
