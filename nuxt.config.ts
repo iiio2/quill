@@ -10,6 +10,12 @@ export default defineNuxtConfig({
       include: ['valibot']
     }
   },
+  nitro: {
+    storage: {
+      // Which candidates were already emailed. Must survive restarts and deploys.
+      deliveries: { driver: 'fs-lite', base: './.data/deliveries' }
+    }
+  },
   runtimeConfig: {
     authUser: 'admin',
     authPassword: '',

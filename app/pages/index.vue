@@ -7,6 +7,13 @@ const ParseMetaSchema = v.object({
   bytes: v.number(),
   rowCount: v.optional(v.number()),
   sheetCount: v.optional(v.number()),
+  hiddenSheetCount: v.optional(v.number()),
+  truncated: v.boolean(),
+})
+
+const SheetSchema = v.object({
+  name: v.string(),
+  rows: v.array(v.record(v.string(), v.unknown())),
   truncated: v.boolean(),
 })
 
@@ -14,7 +21,7 @@ const StructuredSchema = v.object({
   summary: v.string(),
   documentType: v.string(),
   fields: v.record(v.string(), v.unknown()),
-  rows: v.optional(v.array(v.record(v.string(), v.unknown()))),
+  sheets: v.optional(v.array(SheetSchema)),
   tags: v.optional(v.array(v.string())),
 })
 
@@ -94,12 +101,13 @@ const agentActivity = ref<AgentActivity[]>([])
 const planAborted = ref<{ aborted: boolean, reason?: string } | null>(null)
 let activityCounter = 0
 
-const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/i
+const sheetName = ref('')
 const emailColumn = ref('')
 let sendController: AbortController | null = null
 
 function reset() {
   stopSending()
+  sheetName.value = ''
   emailColumn.value = ''
   state.value = 'idle'
   result.value = null
@@ -138,7 +146,9 @@ async function upload(file: File) {
     const raw = await $fetch('/api/upload', { method: 'POST', body })
     result.value = v.parse(ExtractResultSchema, raw)
     state.value = 'result'
-    emailColumn.value = guessEmailColumn()
+    // With several sheets the user has to say which one lists the people to email.
+    sheetName.value = sheets.value.length === 1 ? sheets.value[0]!.name : ''
+    emailColumn.value = defaultEmailColumn(rows.value)
   }
   catch (e: unknown) {
     const err = e as { statusMessage?: string, data?: { statusMessage?: string }, message?: string }
@@ -147,28 +157,22 @@ async function upload(file: File) {
   }
 }
 
-function countEmails(column: string): number {
-  const rows = result.value?.structured.rows ?? []
-  return rows.filter((row) => {
-    const value = row[column]
-    return typeof value === 'string' && EMAIL_RE.test(value.trim())
-  }).length
+const sheets = computed(() => result.value?.structured.sheets ?? [])
+const sheet = computed(() => sheets.value.find(s => s.name === sheetName.value))
+const rows = computed(() => sheet.value?.rows ?? [])
+const rowColumns = computed(() => columnsOf(rows.value))
+const emailColumns = computed(() => findEmailColumns(rows.value))
+const recipientCount = computed(() => (emailColumn.value ? countEmails(rows.value, emailColumn.value) : 0))
+
+function onSheetChange() {
+  emailColumn.value = defaultEmailColumn(rows.value)
 }
 
-function guessEmailColumn(): string {
-  let best = ''
-  let bestCount = 0
-  for (const column of rowColumns.value) {
-    const count = countEmails(column)
-    if (count > bestCount) {
-      best = column
-      bestCount = count
-    }
-  }
-  return best
-}
-
-const recipientCount = computed(() => (emailColumn.value ? countEmails(emailColumn.value) : 0))
+const sendCounts = computed(() => {
+  const count = (status: SendStatus['status']) => sendStatuses.value.filter(s => s.status === status).length
+  const [sent, failed, skipped] = [count('sent'), count('failed'), count('skipped')]
+  return { sent, failed, skipped, unprocessed: Math.max(0, sendTotal.value - sent - failed - skipped) }
+})
 
 function stopSending() {
   sendController?.abort()
@@ -178,8 +182,7 @@ function stopSending() {
 onBeforeUnmount(stopSending)
 
 async function startSending() {
-  const rows = result.value?.structured.rows
-  if (!rows?.length || sendState.value === 'running') return
+  if (!rows.value.length || sendState.value === 'running') return
 
   const controller = new AbortController()
   sendController = controller
@@ -196,7 +199,7 @@ async function startSending() {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
       body: JSON.stringify({
-        rows,
+        rows: rows.value,
         emailColumn: emailColumn.value,
         mode: result.value?.sendMode,
         filename: result.value?.filename,
@@ -228,7 +231,11 @@ async function startSending() {
       }
     }
 
-    if (sendState.value === 'running') sendState.value = 'done'
+    // Only plan-done means the run finished. Without it the connection dropped partway.
+    if (sendState.value === 'running') {
+      sendState.value = 'error'
+      sendErrorMsg.value = 'The connection closed before the run finished.'
+    }
   }
   catch (e: unknown) {
     if (controller.signal.aborted) {
@@ -341,16 +348,6 @@ async function copyJson() {
   setTimeout(() => { justCopied.value = false }, 1500)
 }
 
-const rowColumns = computed(() => {
-  const rows = result.value?.structured.rows
-  if (!rows || rows.length === 0) return []
-  const keys = new Set<string>()
-  for (const row of rows) {
-    for (const k of Object.keys(row)) keys.add(k)
-  }
-  return Array.from(keys)
-})
-
 function formatCell(value: unknown): string {
   if (value === null || value === undefined) return ''
   if (typeof value === 'object') return JSON.stringify(value)
@@ -452,6 +449,7 @@ function formatBytes(n: number): string {
               {{ formatBytes(result.parseMeta.bytes) }}
               <template v-if="result.parseMeta.rowCount != null">· {{ result.parseMeta.rowCount }} rows</template>
               <template v-if="result.parseMeta.sheetCount != null">· {{ result.parseMeta.sheetCount }} sheets</template>
+              <template v-if="result.parseMeta.hiddenSheetCount">· {{ result.parseMeta.hiddenSheetCount }} hidden, ignored</template>
               <template v-if="result.parseMeta.truncated">· truncated</template>
             </p>
           </div>
@@ -521,8 +519,30 @@ function formatBytes(n: number): string {
             </dl>
           </section>
 
+          <section v-if="sheets.length > 1">
+            <label class="flex flex-wrap items-center gap-2 text-sm text-slate-700">
+              Sheet
+              <select
+                v-model="sheetName"
+                :disabled="sendState !== 'idle'"
+                class="rounded-md border border-slate-300 bg-white px-2 py-1 text-sm disabled:opacity-50"
+                @change="onSheetChange"
+              >
+                <option value="" disabled>
+                  Choose a sheet
+                </option>
+                <option v-for="s in sheets" :key="s.name" :value="s.name">
+                  {{ s.name }} ({{ s.rows.length }} rows)
+                </option>
+              </select>
+            </label>
+            <p v-if="!sheet" class="mt-2 text-sm text-slate-700">
+              Choose the sheet that lists the candidates to reject. Only that sheet is used.
+            </p>
+          </section>
+
           <section
-            v-if="result.structured.rows?.length && sendState === 'idle'"
+            v-if="rows.length && sendState === 'idle'"
             class="rounded-lg border border-slate-200 bg-slate-50 px-4 py-4"
           >
             <h2 class="mb-2 text-xs font-semibold uppercase tracking-wide text-slate-500">
@@ -547,11 +567,14 @@ function formatBytes(n: number): string {
                   </option>
                 </select>
               </label>
+              <p v-if="!emailColumn && emailColumns.length > 1" class="mt-2 text-sm text-amber-800">
+                Several columns contain email addresses: {{ emailColumns.join(', ') }}. Choose the one with the candidates' addresses.
+              </p>
               <p class="mt-2 text-sm text-slate-700">
-                {{ recipientCount }} of {{ result.structured.rows.length }} rows have a valid address.
+                {{ recipientCount }} of {{ rows.length }} rows have a valid address.
                 <strong v-if="result.sendMode === 'live'" class="text-red-700">These are real emails to candidates.</strong>
                 <span v-else>Test mode: every email goes to your test address.</span>
-                <span v-if="result.parseMeta.truncated"> The file was cut to the first {{ result.structured.rows.length }} rows.</span>
+                <span v-if="sheet?.truncated"> Only the first {{ rows.length }} rows were read. Split the file to email the rest.</span>
               </p>
               <button
                 class="mt-3 rounded-md px-4 py-2 text-sm font-medium text-white transition disabled:cursor-not-allowed disabled:opacity-50"
@@ -592,7 +615,7 @@ function formatBytes(n: number): string {
               </h2>
               <span class="text-xs text-slate-500">
                 <template v-if="sendState === 'running'">
-                  {{ sendStatuses.filter(s => s.status === 'sent').length }} / {{ sendTotal }} sent
+                  {{ sendCounts.sent }} / {{ sendTotal }} sent
                   <button
                     class="ml-2 rounded border border-red-300 px-2 py-0.5 font-medium text-red-700 transition hover:bg-red-50"
                     @click="stopSending"
@@ -600,10 +623,10 @@ function formatBytes(n: number): string {
                     Stop
                   </button>
                 </template>
-                <template v-else-if="sendState === 'done'">
-                  Done — {{ sendStatuses.filter(s => s.status === 'sent').length }} sent,
-                  {{ sendStatuses.filter(s => s.status === 'failed').length }} failed,
-                  {{ sendStatuses.filter(s => s.status === 'skipped').length }} skipped
+                <template v-else-if="sendTotal">
+                  {{ sendState === 'done' && !sendCounts.unprocessed ? 'Done' : 'Incomplete' }} — {{ sendCounts.sent }} sent,
+                  {{ sendCounts.failed }} failed,
+                  {{ sendCounts.skipped }} skipped<template v-if="sendCounts.unprocessed">, {{ sendCounts.unprocessed }} not processed</template>
                 </template>
               </span>
             </div>
@@ -625,6 +648,12 @@ function formatBytes(n: number): string {
             >
               {{ sendErrorMsg }}
             </div>
+            <p
+              v-if="sendState !== 'running' && sendCounts.unprocessed && !sendTestMode"
+              class="mb-2 text-xs text-slate-600"
+            >
+              To continue, upload the file again. Candidates who were already emailed are skipped.
+            </p>
             <ul class="divide-y divide-slate-100 rounded-lg border border-slate-200">
               <li
                 v-for="status in sendStatuses"
@@ -651,13 +680,13 @@ function formatBytes(n: number): string {
                     → {{ status.target }}
                   </span>
                 </div>
-                <div class="shrink-0 text-xs">
-                  <span v-if="status.status === 'sending'" class="text-slate-500">Sending…</span>
+                <div class="max-w-[60%] text-right text-xs">
+                  <span v-if="status.status === 'sending'" class="text-slate-500">{{ sendState === 'running' ? 'Sending…' : 'Outcome unknown' }}</span>
                   <span v-else-if="status.status === 'sent'" class="text-emerald-700">Sent</span>
-                  <span v-else-if="status.status === 'failed'" class="text-red-700" :title="status.error">
-                    Failed
+                  <span v-else-if="status.status === 'failed'" class="text-red-700">
+                    Failed<template v-if="status.error">: {{ status.error }}</template>
                   </span>
-                  <span v-else class="text-amber-700" :title="status.reason">Skipped</span>
+                  <span v-else class="text-amber-700">Skipped<template v-if="status.reason">: {{ status.reason }}</template></span>
                 </div>
               </li>
               <li
@@ -669,9 +698,9 @@ function formatBytes(n: number): string {
             </ul>
           </section>
 
-          <section v-if="result.structured.rows?.length">
+          <section v-if="rows.length">
             <h2 class="mb-2 text-xs font-semibold uppercase tracking-wide text-slate-500">
-              Rows ({{ result.structured.rows.length }})
+              Rows ({{ rows.length }})
             </h2>
             <div class="overflow-x-auto rounded-lg border border-slate-200">
               <table class="w-full text-left text-sm">
@@ -687,7 +716,7 @@ function formatBytes(n: number): string {
                   </tr>
                 </thead>
                 <tbody class="divide-y divide-slate-100">
-                  <tr v-for="(row, i) in result.structured.rows" :key="i">
+                  <tr v-for="(row, i) in rows" :key="i">
                     <td
                       v-for="col in rowColumns"
                       :key="col"

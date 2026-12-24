@@ -1,5 +1,6 @@
+import { Resend } from 'resend'
 import * as v from 'valibot'
-import { runOrchestrator, type OrchestratorEvent } from '../agents/orchestrator'
+import { createOrchestrator, type OrchestratorEvent } from '../agents/orchestrator'
 
 const RowSchema = v.record(v.string(), v.unknown())
 
@@ -62,17 +63,8 @@ export default defineEventHandler(async (event) => {
 
   const run = async () => {
     try {
-      const { agent, prompt, state } = await runOrchestrator({
-        rows,
-        filename,
-        emailColumn,
-        openaiApiKey,
-        resendApiKey: apiKey,
-        fromEmail,
-        testTo: mode === 'test' ? testTo : undefined,
-        abortSignal: controller.signal,
-        emit,
-      })
+      const { agent, prompt, state, columns } = createOrchestrator({ rows, filename, openaiApiKey, emit })
+      await emit({ type: 'plan-start', total: rows.length, columns, testMode: mode === 'test' })
 
       const result = await agent.stream({ prompt, abortSignal: controller.signal })
 
@@ -84,23 +76,36 @@ export default defineEventHandler(async (event) => {
           await emit({ type: 'tool-result', toolName: part.toolName, result: part.output })
         }
         else if (part.type === 'tool-error') {
+          // The agent sees the error too and can try again.
           console.error(`[run] tool ${part.toolName} failed:`, part.error)
-          await emit({ type: 'error', error: `Tool ${part.toolName} failed. See the server log.` })
+          await emit({ type: 'log', message: `Tool ${part.toolName} failed` })
         }
         else if (part.type === 'error') {
-          console.error('[run] agent failed:', part.error)
-          await emit({ type: 'error', error: 'The agent failed. See the server log.' })
+          throw part.error
         }
       }
+      if (controller.signal.aborted) return
 
-      await emit({
-        type: 'plan-done',
-        sent: state.sent,
-        failed: state.failed,
-        skipped: state.skipped,
-        aborted: state.aborted,
-        abortReason: state.abortReason,
+      if (state.aborted) {
+        await emit({ type: 'plan-done', sent: 0, failed: 0, skipped: 0, aborted: true, abortReason: state.abortReason })
+        return
+      }
+
+      const resend = new Resend(apiKey)
+      const { stopReason, ...counts } = await sendRejections({
+        rows,
+        emailColumn,
+        nameColumn: state.nameColumn,
+        roleColumn: state.roleColumn,
+        fromEmail,
+        testTo: mode === 'test' ? testTo : undefined,
+        send: (email, options) => resend.emails.send(email, options),
+        log: useStorage('deliveries'),
+        abortSignal: controller.signal,
+        emit,
       })
+
+      await emit({ type: 'plan-done', ...counts, aborted: stopReason !== undefined, abortReason: stopReason })
     }
     catch (cause) {
       if (!controller.signal.aborted) {

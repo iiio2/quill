@@ -45,6 +45,9 @@ function inferType(value: unknown): string {
 function buildExtractorTools(input: ExtractorInput) {
   const rows = flattenRows(input)
   const columns = uniqueColumns(rows)
+  // The model only sees these labels, and refers to columns by them.
+  const labels = labelColumns(columns)
+  const columnByLabel = new Map(Array.from(labels, ([column, label]) => [label, column]))
 
   return {
     list_columns: tool({
@@ -71,7 +74,7 @@ function buildExtractorTools(input: ExtractorInput) {
             const filled = values.filter(v => v !== null && v !== undefined && v !== '').length
             const firstFilled = values.find(v => v !== null && v !== undefined && v !== '')
             return {
-              name,
+              name: labels.get(name),
               inferredType: inferType(firstFilled),
               fillRate: rows.length === 0 ? 0 : Math.round((filled / rows.length) * 100) / 100,
             }
@@ -87,12 +90,13 @@ function buildExtractorTools(input: ExtractorInput) {
       inputSchema: valibotSchema(v.object({
         column: v.string(),
       })),
-      execute: async ({ column }) => {
+      execute: async ({ column: label }) => {
         if (input.kind === 'txt') {
           return { error: 'No columns in a txt file.' }
         }
-        if (!columns.includes(column)) {
-          return { error: `Unknown column "${column}". Known columns: ${columns.join(', ')}` }
+        const column = columnByLabel.get(label)
+        if (column === undefined) {
+          return { error: `Unknown column "${label}". Known columns: ${Array.from(columnByLabel.keys()).join(', ')}` }
         }
         const values = rows.map(r => r[column])
         const filledValues = values.filter(v => v !== null && v !== undefined && v !== '')
@@ -106,7 +110,7 @@ function buildExtractorTools(input: ExtractorInput) {
           .slice(0, 8)
           .map(([value, count]) => ({ value: redactValue(value), count }))
         return {
-          column,
+          column: label,
           totalRows: rows.length,
           filled: filledValues.length,
           empty: rows.length - filledValues.length,
@@ -129,7 +133,7 @@ function buildExtractorTools(input: ExtractorInput) {
           return { error: 'No rows in a txt file. Use sample_text instead.' }
         }
         const limit = n ?? 5
-        return { rows: rows.slice(0, limit).map(redactRow), totalAvailable: rows.length }
+        return { rows: rows.slice(0, limit).map(row => redactRow(row, labels)), totalAvailable: rows.length }
       },
     }),
 
@@ -145,7 +149,7 @@ function buildExtractorTools(input: ExtractorInput) {
           return { error: 'Not a txt file. Use sample_rows or list_columns instead.' }
         }
         const limit = n ?? 1000
-        return { text: redactText(input.text.slice(0, limit)), totalChars: input.text.length }
+        return { text: redactText(input.text).slice(0, limit), totalChars: input.text.length }
       },
     }),
   }
@@ -185,11 +189,12 @@ export async function runExtractor(input: ExtractorInput, openaiApiKey: string) 
     stopWhen: stepCountIs(8),
   })
 
+  const filename = redactText(input.filename)
   const header = input.kind === 'txt'
-    ? `File: ${input.filename} (txt, ${input.text.length} chars)`
+    ? `File: ${filename} (txt, ${input.text.length} chars)`
     : input.kind === 'csv'
-      ? `File: ${input.filename} (csv, ${input.rows.length} rows, ${input.fields.length} columns)`
-      : `File: ${input.filename} (xlsx, ${input.sheets.length} sheets)`
+      ? `File: ${filename} (csv, ${input.rows.length} rows, ${input.fields.length} columns)`
+      : `File: ${filename} (xlsx, ${input.sheets.length} sheets)`
 
   return agent.generate({
     prompt: `${header}\n\nUse the tools to inspect the file, then produce the structured output.`,
