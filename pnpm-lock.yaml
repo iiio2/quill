@@ -11,9 +11,9 @@ importers:
 
   .:
     dependencies:
-      '@ai-sdk/google':
-        specifier: ^3.0.156
-        version: 3.0.156(zod@4.6.7)
+      '@ai-sdk/openai':
+        specifier: ^3.0.151
+        version: 3.0.151(zod@4.6.7)
       '@ai-sdk/valibot':
         specifier: ^2.0.70
         version: 2.0.70(@valibot/to-json-schema@1.6.0(valibot@1.6.0))(valibot@1.6.0)(zod@4.6.7)
@@ -60,8 +60,8 @@ packages:
     peerDependencies:
       zod: ^3.25.76 || ^4.1.8
 
-  '@ai-sdk/google@3.0.156':
-    resolution: {integrity: sha512-7yuiWL5yjnNsCbm66bXtvk11XbTWPaepVSlp72CtMSn2JFtqf+RZUZ8BVp9DQlovr/qBXutouIP0qC4aL/HgXA==}
+  '@ai-sdk/openai@3.0.151':
+    resolution: {integrity: sha512-2pwqKEUkPGFBiz3jrHX/9fL3bEPEC1iO8Eh3V1NKlyHfFqO/wlqjX76Pcao/63McfEc1PeNx/VwHqdD65cndnA==}
     engines: {node: '>=18'}
     peerDependencies:
       zod: ^3.25.76 || ^4.1.8
@@ -3434,7 +3434,7 @@ snapshots:
       '@vercel/oidc': 3.2.0
       zod: 4.6.7
 
-  '@ai-sdk/google@3.0.156(zod@4.6.7)':
+  '@ai-sdk/openai@3.0.151(zod@4.6.7)':
     dependencies:
       '@ai-sdk/provider': 3.0.19
       '@ai-sdk/provider-utils': 4.0.69(zod@4.6.7)

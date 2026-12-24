@@ -1,4 +1,4 @@
-import { google } from '@ai-sdk/google'
+import { createOpenAI, type OpenAILanguageModelResponsesOptions } from '@ai-sdk/openai'
 import { valibotSchema } from '@ai-sdk/valibot'
 import { ToolLoopAgent, stepCountIs, tool } from 'ai'
 import { Resend } from 'resend'
@@ -22,6 +22,7 @@ interface OrchestratorOptions {
   filename?: string
   /** Chosen by the user, never by the model: it decides who gets emailed. */
   emailColumn: string
+  openaiApiKey: string
   resendApiKey: string
   fromEmail: string
   testTo?: string
@@ -55,7 +56,7 @@ function pickValue(row: OrchestratorRow, column: string | undefined): string | u
 }
 
 export async function runOrchestrator(opts: OrchestratorOptions) {
-  const { rows, filename, emailColumn, resendApiKey, fromEmail, testTo, abortSignal, emit } = opts
+  const { rows, filename, emailColumn, openaiApiKey, resendApiKey, fromEmail, testTo, abortSignal, emit } = opts
   const resend = new Resend(resendApiKey)
   const columns = uniqueColumns(rows)
 
@@ -250,7 +251,11 @@ export async function runOrchestrator(opts: OrchestratorOptions) {
   }
 
   const agent = new ToolLoopAgent({
-    model: google('gemini-2.5-flash'),
+    model: createOpenAI({ apiKey: openaiApiKey })('gpt-6-luna'),
+    // Files contain candidate data, so do not let OpenAI store the responses.
+    providerOptions: {
+      openai: { store: false } satisfies OpenAILanguageModelResponsesOptions,
+    },
     instructions: [
       'You are an orchestrator agent. Your goal: send respectful interview rejection emails to every',
       'candidate in the uploaded file, while handling messy data sensibly.',

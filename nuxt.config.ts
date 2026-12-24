@@ -15,6 +15,7 @@ export default defineNuxtConfig({
     authPassword: '',
     trustProxy: false,
     liveSending: false,
+    openaiApiKey: '',
     resendApiKey: '',
     resendFromEmail: '',
     resendTestTo: ''

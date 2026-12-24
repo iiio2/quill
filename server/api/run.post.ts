@@ -16,11 +16,13 @@ export default defineEventHandler(async (event) => {
   rateLimit(event, 'run', 10, 60 * 60_000)
 
   const config = useRuntimeConfig(event)
+  const openaiApiKey = config.openaiApiKey
   const apiKey = config.resendApiKey
   const fromEmail = config.resendFromEmail
   const testTo = config.resendTestTo
   const mode = resolveSendMode(config)
 
+  if (!openaiApiKey) throw createError({ statusCode: 500, statusMessage: 'NUXT_OPENAI_API_KEY is not set' })
   if (!apiKey) throw createError({ statusCode: 500, statusMessage: 'NUXT_RESEND_API_KEY is not set' })
   if (!fromEmail) throw createError({ statusCode: 500, statusMessage: 'NUXT_RESEND_FROM_EMAIL is not set' })
   if (mode === 'disabled') {
@@ -64,6 +66,7 @@ export default defineEventHandler(async (event) => {
         rows,
         filename,
         emailColumn,
+        openaiApiKey,
         resendApiKey: apiKey,
         fromEmail,
         testTo: mode === 'test' ? testTo : undefined,

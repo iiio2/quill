@@ -1,13 +1,14 @@
-import { google } from '@ai-sdk/google'
+import { createOpenAI, type OpenAILanguageModelResponsesOptions } from '@ai-sdk/openai'
 import { valibotSchema } from '@ai-sdk/valibot'
 import { Output, ToolLoopAgent, stepCountIs, tool } from 'ai'
 import * as v from 'valibot'
 
-export const ExtractedDocument = v.object({
+// OpenAI strict output needs a strict object with no optional fields.
+export const ExtractedDocument = v.strictObject({
   summary: v.string(),
   documentType: v.string(),
   fieldsJson: v.string(),
-  tags: v.optional(v.array(v.string())),
+  tags: v.array(v.string()),
 })
 
 export type ExtractorInput
@@ -171,9 +172,13 @@ const extractorInstructions = [
   'Never fabricate values that are not present in the input.',
 ].join('\n')
 
-export async function runExtractor(input: ExtractorInput) {
+export async function runExtractor(input: ExtractorInput, openaiApiKey: string) {
   const agent = new ToolLoopAgent({
-    model: google('gemini-2.5-flash'),
+    model: createOpenAI({ apiKey: openaiApiKey })('gpt-6-luna'),
+    // Files contain candidate data, so do not let OpenAI store the responses.
+    providerOptions: {
+      openai: { store: false } satisfies OpenAILanguageModelResponsesOptions,
+    },
     instructions: extractorInstructions,
     tools: buildExtractorTools(input),
     output: Output.object({ schema: valibotSchema(ExtractedDocument) }),

@@ -155,6 +155,9 @@ function toExtractorInput(filename: string, parsed: Parsed): ExtractorInput {
 export default defineEventHandler(async (event) => {
   rateLimit(event, 'upload', 30, 10 * 60_000)
   assertBodySize(event, MAX_REQUEST_BYTES)
+  const config = useRuntimeConfig(event)
+  if (!config.openaiApiKey) throw createError({ statusCode: 500, statusMessage: 'NUXT_OPENAI_API_KEY is not set' })
+
   const parts = await readMultipartFormData(event)
   const file = pickSingleFile(parts)
   const kind = detectKind(file)
@@ -166,12 +169,12 @@ export default defineEventHandler(async (event) => {
 
   try {
     const input = toExtractorInput(file.filename, parsed)
-    const { output } = await runExtractor(input)
+    const { output } = await runExtractor(input, config.openaiApiKey)
     return {
       filename: file.filename,
       kind,
       parseMeta: parsed.meta,
-      sendMode: resolveSendMode(useRuntimeConfig(event)),
+      sendMode: resolveSendMode(config),
       structured: {
         summary: output.summary,
         documentType: output.documentType,
