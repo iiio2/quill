@@ -199,7 +199,7 @@ function createExtractor(input: ExtractorInput, openaiApiKey: string) {
     .compile()
 }
 
-export async function runExtractor(input: ExtractorInput, openaiApiKey: string) {
+export async function runExtractor(input: ExtractorInput, openaiApiKey: string, signal?: AbortSignal) {
   const filename = redactText(input.filename)
   const header = input.kind === 'txt'
     ? `File: ${filename} (txt, ${input.text.length} chars)`
@@ -212,7 +212,7 @@ export async function runExtractor(input: ExtractorInput, openaiApiKey: string) 
       role: 'user',
       content: `${header}\n\nUse the tools to inspect the file, then produce the structured output.`,
     }],
-  }, { recursionLimit: recursionLimitFor(MAX_AGENT_STEPS) })
+  }, { signal, recursionLimit: recursionLimitFor(MAX_AGENT_STEPS) })
 
   const answer = messages.at(-1)
   if (answer?.type !== 'ai') throw new Error(`No answer after ${MAX_AGENT_STEPS} agent steps`)

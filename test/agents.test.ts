@@ -224,6 +224,18 @@ describe('extractor', () => {
     expect(requests).toHaveLength(1)
   })
 
+  it('stops asking the model when the upload is cancelled', async () => {
+    const controller = new AbortController()
+    replies = [[call('list_columns')]]
+    const fakeFetch = fetch
+    vi.stubGlobal('fetch', (...args: Parameters<typeof fetch>) => {
+      if (requests.length === 1) controller.abort()
+      return fakeFetch(...args)
+    })
+    await expect(runExtractor(csv, 'test', controller.signal)).rejects.toThrow()
+    expect(requests).toHaveLength(1)
+  })
+
   it('asks again twice when the answer is not JSON, then fails', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
     replies = [[say('sorry')]]

@@ -18,6 +18,7 @@
     "nuxt": "^4.7.1",
     "papaparse": "^5.7.2",
     "resend": "^6.51.0",
+    "unstorage": "^1.17.6",
     "valibot": "^1.6.0",
     "vue": "^3.5.48",
     "vue-router": "^5.7.6",

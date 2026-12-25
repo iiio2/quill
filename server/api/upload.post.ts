@@ -53,6 +53,10 @@ export default defineEventHandler(async (event) => {
   const config = useRuntimeConfig(event)
   if (!config.openaiApiKey) throw createError({ statusCode: 500, statusMessage: 'NUXT_OPENAI_API_KEY is not set' })
 
+  // Closing the page or removing the file drops the connection, which ends the extraction.
+  const controller = new AbortController()
+  event.node.res.on('close', () => controller.abort())
+
   const parts = await readMultipartFormData(event)
   const file = pickSingleFile(parts)
   const kind = detectKind(file)
@@ -64,7 +68,7 @@ export default defineEventHandler(async (event) => {
 
   try {
     const input = toExtractorInput(file.filename, parsed)
-    const output = await runExtractor(input, config.openaiApiKey)
+    const output = await runExtractor(input, config.openaiApiKey, controller.signal)
     return {
       filename: file.filename,
       kind,
@@ -81,7 +85,7 @@ export default defineEventHandler(async (event) => {
     }
   }
   catch (cause) {
-    console.error('[upload] extraction failed:', cause)
+    if (!controller.signal.aborted) console.error('[upload] extraction failed:', cause)
     throw createError({ statusCode: 502, statusMessage: 'extraction failed, see the server log' })
   }
 })
